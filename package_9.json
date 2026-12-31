@@ -1,0 +1,9 @@
+{
+  "name": "chancer-postback",
+  "version": "1.0.0",
+  "description": "Chancer (BetAffiliation) -> Meta CAPI postback server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
