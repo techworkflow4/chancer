@@ -2,6 +2,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const https = require("https");
+const crypto = require("crypto");
 
 const LOG_FILE = path.join(__dirname, "conversions.log");
 const CLICKS_FILE = path.join(__dirname, "clicks.log");
@@ -81,6 +82,12 @@ function sendToMetaCAPI(eventName, fbclid, clickTs, userIp, useragent, depositAm
   if (fbclid) userData.fbc = "fb.1." + (clickTs || Date.now()) + "." + fbclid;
   if (userIp) userData.client_ip_address = userIp.replace("::ffff:", "");
   if (useragent) userData.client_user_agent = useragent;
+  // Stable per-player id (hashed) so every event has at least one match param and is
+  // never rejected by Meta for "insufficient customer information".
+  if (txid && !isUnresolvedMacro(txid)) {
+    userData.external_id = crypto.createHash("sha256")
+      .update(String(txid).trim().toLowerCase()).digest("hex");
+  }
 
   const eventId = (txid && !isUnresolvedMacro(txid)) ? ("chancer_" + txid)
                   : (fbclid ? (fbclid.substring(0, 16) + "_" + eventName) : (Date.now() + "_" + eventName));
