@@ -9,19 +9,16 @@ const PORT = process.env.PORT || 3000;
 
 // === Chancer tracking / affiliate link ===
 // Chancer runs on BetAffiliation ( /visit/?bta=<account>&nci=<creative> ).
-// Our click id rides in BetAffiliation's affiliate sub-id param "mtag".
+// Our value rides in BetAffiliation's affiliate sub-id param "afp",
+// and comes back in the postback via the [afp] macro ( mtag=[afp] ).
 const TRACKING_URL = process.env.TRACKING_URL || "https://lets.gochancer.com/visit/?bta=35143&nci=5385&utm_campaign=PaidMedia";
-const SUBID_PARAM = process.env.SUBID_PARAM || "mtag";
+const SUBID_PARAM = process.env.SUBID_PARAM || "afp";
 
 // === Meta ===
 const PIXEL_ID = process.env.PIXEL_ID || "1901024307810207";
 const CAPI_TOKEN = process.env.CAPI_TOKEN || "EAAmVHjrvSxgBTfq8mJAhv3ZAGutKHR5JUuzuDIwTNvNSpZC5YTMMkXe16DEaqpSkZB5vIF7i5kjXemC3MT7fY0v0ImZBpi14J0WPDILl7gFqgXRFsZAFSk5a6Vux9mBtBoOLfbFXdP670mvWC6ZAQZAS6IGfN40P4dl8UNroO1SoHzGaJE9ZCiyvoIIFvkY84rAzQwZDZD";
 
-// IP fallback matching (default OFF to avoid phantom / mis-attributed conversions)
-const ALLOW_IP_FALLBACK = process.env.ALLOW_IP_FALLBACK === "true";
-
 const clickMap = {};
-const ipMap = {};
 
 function logToFile(file, data) {
   const entry = JSON.stringify({ ...data, timestamp: new Date().toISOString() }) + "\n";
@@ -41,7 +38,7 @@ function parseQuery(queryString) {
   return params;
 }
 
-// Reject unresolved macro literals (e.g. "{subid}", "%click_id%", "[clickid]")
+// Reject unresolved macro literals (e.g. "[afp]", "{subid}", "%click_id%")
 function isUnresolvedMacro(v) {
   if (!v) return true;
   if (v.indexOf("{") !== -1 || v.indexOf("}") !== -1) return true;
@@ -63,13 +60,30 @@ function getMetaEventName(event) {
   return null;
 }
 
-function sendToMetaCAPI(eventName, fbclid, clickid, ip, useragent, depositAmount, currency, txid) {
+// afp carries "<clickEpochMs>_<fbclid>" so the fbclid round-trips back to us in the
+// postback (mtag=[afp]). Stateless: no reliance on in-memory state surviving the
+// (often days-long) gap between click and FTD, or a Railway redeploy.
+function encodeAfp(fbclid, clickTs, clickid) {
+  return fbclid ? (clickTs + "_" + fbclid) : clickid;
+}
+function decodeAfp(raw) {
+  // returns { fbclid, clickTs } parsed from "<ms>_<fbclid>"; else empty
+  if (!raw) return { fbclid: "", clickTs: 0 };
+  const us = raw.indexOf("_");
+  if (us > 0 && /^[0-9]+$/.test(raw.substring(0, us))) {
+    return { fbclid: raw.substring(us + 1), clickTs: parseInt(raw.substring(0, us), 10) };
+  }
+  return { fbclid: "", clickTs: 0 };
+}
+
+function sendToMetaCAPI(eventName, fbclid, clickTs, userIp, useragent, depositAmount, currency, txid) {
   const userData = {};
-  if (fbclid) userData.fbc = "fb.1." + Date.now() + "." + fbclid;
-  if (ip) userData.client_ip_address = ip.replace("::ffff:", "");
+  if (fbclid) userData.fbc = "fb.1." + (clickTs || Date.now()) + "." + fbclid;
+  if (userIp) userData.client_ip_address = userIp.replace("::ffff:", "");
   if (useragent) userData.client_user_agent = useragent;
 
-  const eventId = (txid && !isUnresolvedMacro(txid)) ? ("chancer_" + txid) : (clickid + "_" + eventName);
+  const eventId = (txid && !isUnresolvedMacro(txid)) ? ("chancer_" + txid)
+                  : (fbclid ? (fbclid.substring(0, 16) + "_" + eventName) : (Date.now() + "_" + eventName));
 
   const eventPayload = {
     event_name: eventName,
@@ -122,29 +136,35 @@ const server = http.createServer(function(req, res) {
     const clickid = generateClickId();
     const fbclid = clean(params.fbclid);
     const useragent = req.headers["user-agent"] || "";
-    const utm_campaign = params.utm_campaign || "";
-    const utm_source = params.utm_source || "";
-    const utm_content = params.utm_content || "";
+    const clickTs = Date.now();
 
-    clickMap[clickid] = { fbclid: fbclid, useragent: useragent, ip: ip,
-      utm_campaign: utm_campaign, utm_source: utm_source, utm_content: utm_content };
-    if (fbclid) ipMap[ip] = { fbclid: fbclid, useragent: useragent, clickid: clickid };
+    // Keep IP / UA keyed by fbclid so we can enrich the postback if the click is
+    // still in memory (same deployment). fbc alone still matches if it isn't.
+    if (fbclid) clickMap["fb:" + fbclid] = { ip: ip, useragent: useragent, ts: clickTs };
 
-    logToFile(CLICKS_FILE, { clickid: clickid, fbclid: fbclid, utm_campaign: utm_campaign,
-      utm_source: utm_source, utm_content: utm_content, ip: ip, useragent: useragent,
+    logToFile(CLICKS_FILE, { clickid: clickid, fbclid: fbclid,
+      utm_campaign: params.utm_campaign || "", utm_source: params.utm_source || "",
+      utm_content: params.utm_content || "", ip: ip, useragent: useragent,
       ref: req.headers["referer"] || "" });
 
+    var afpValue = encodeAfp(fbclid, clickTs, clickid);
     var sep = TRACKING_URL.indexOf("?") === -1 ? "?" : "&";
-    var redirectUrl = TRACKING_URL + sep + SUBID_PARAM + "=" + encodeURIComponent(clickid);
+    var redirectUrl = TRACKING_URL + sep + SUBID_PARAM + "=" + encodeURIComponent(afpValue);
     res.writeHead(302, { Location: redirectUrl });
     res.end();
     return;
   }
 
   if (pathname === "/postback") {
-    var clickid = params[SUBID_PARAM] || params.mtag || params.sub_aff_id || params.sub || params.subid ||
-                  params.clickid || params.click_id || params.s2s || params.cid || "";
-    if (isUnresolvedMacro(clickid)) clickid = "unknown";
+    // Chancer returns our afp value in "mtag" ( mtag=[afp] ).
+    var raw = params.mtag || params.afp || params[SUBID_PARAM] || params.sub ||
+              params.subid || params.clickid || params.click_id || params.s2s || params.cid || "";
+    if (isUnresolvedMacro(raw)) raw = "";
+
+    const decoded = decodeAfp(raw);
+    var fbclid = decoded.fbclid;
+    var clickTs = decoded.clickTs;
+
     const event = (params.event || params.event_name || params.status || "unknown").toLowerCase();
     const txid = clean(params.txid || params.txn || params.transaction_id || params.trans_id || params.player_id);
     var depositAmount = params.amount || params.deposit_amount || params.payout || params.sum || "";
@@ -152,27 +172,23 @@ const server = http.createServer(function(req, res) {
     var currency = params.currency || "";
     if (isUnresolvedMacro(currency)) currency = "";
 
-    let clickData = clickMap[clickid] || {};
-    let fbclid = clickData.fbclid || "";
-    let useragent = clickData.useragent || "";
-    let matchMethod = "clickid";
-
-    if (ALLOW_IP_FALLBACK && ((!fbclid) || clickid === "unknown") && ipMap[ip]) {
-      clickData = ipMap[ip];
-      fbclid = clickData.fbclid || "";
-      useragent = clickData.useragent || "";
-      matchMethod = "ip_fallback";
+    // Enrich with click-time IP / UA if still cached in memory (bonus; fbc is the match).
+    var userIp = "";
+    var useragent = "";
+    if (fbclid && clickMap["fb:" + fbclid]) {
+      userIp = clickMap["fb:" + fbclid].ip || "";
+      useragent = clickMap["fb:" + fbclid].useragent || "";
+      if (!clickTs) clickTs = clickMap["fb:" + fbclid].ts || 0;
     }
 
-    logToFile(LOG_FILE, { clickid: clickid, event: event, txid: txid,
+    logToFile(LOG_FILE, { raw: raw, event: event, txid: txid,
       depositAmount: depositAmount, currency: currency,
-      fbclid: fbclid, matchMethod: matchMethod, ip: ip });
+      fbclid: fbclid ? "YES" : "NO", ip: userIp });
 
     const metaEventName = getMetaEventName(event);
     if (metaEventName) {
-      sendToMetaCAPI(metaEventName, fbclid, clickid, ip, useragent, depositAmount, currency, txid);
-      console.log("Sent to Meta CAPI:", metaEventName, "| event:", event,
-        "| match:", matchMethod, "| fbclid:", fbclid ? "YES" : "NO");
+      sendToMetaCAPI(metaEventName, fbclid, clickTs, userIp, useragent, depositAmount, currency, txid);
+      console.log("Sent to Meta CAPI:", metaEventName, "| event:", event, "| fbclid:", fbclid ? "YES" : "NO");
     } else {
       console.log("Postback ignored (unmapped event):", event);
     }
